@@ -16,7 +16,11 @@ from persistence import (
     load_messages_from_db,
     get_messages_for_display,
 )
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessageChunk, HumanMessage
+from fastapi.responses import StreamingResponse
+from typing import AsyncIterator
+import asyncio
+import json
 import logging
 import uuid
 from config import settings
@@ -48,61 +52,105 @@ async def health() -> dict:
     return {"status": "ok", "version": settings.api_version}
 
 
-@app.post("/api/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest) -> ChatResponse:
+async def run_turn(message: str, thread_id: str | None) -> AsyncIterator[dict]:
     """
-    Chat endpoint with conversation persistence.
-    Creates or continues a thread based on thread_id.
+    Run one conversation turn, saving it when it completes.
+
+    Creates a thread if thread_id is None. Yields events as they happen:
+    - {"type": "thread", "thread_id"}: always first
+    - {"type": "search", "query"}: the agent is searching its sources
+    - {"type": "token", "text"}: next piece of the answer
+    - {"type": "done", "reply"}: the complete answer
+    - {"type": "error", "message"}: the turn failed
     """
-    # Generate or use existing thread_id
-    thread_id = req.thread_id or str(uuid.uuid4())
-    config = {"configurable": {"thread_id": thread_id}}
-    
-    # Create thread if new
-    if not req.thread_id:
-        create_thread(thread_id=thread_id, title=req.message[:60], preview=req.message[:50])
-    
+    is_new = not thread_id
+    thread_id = thread_id or str(uuid.uuid4())
+    yield {"type": "thread", "thread_id": thread_id}
+
     try:
-        # Load existing messages from database
-        existing_messages = load_messages_from_db(thread_id)
-        logger.info(f"Loaded {len(existing_messages)} existing messages for thread {thread_id}")
-        
-        # Add new user message
-        new_user_message = HumanMessage(content=req.message)
-        all_messages = existing_messages + [new_user_message]
-        
-        agent = get_science_agent()
-        
-        # Invoke agent with all messages (existing + new)
-        initial_state = {"messages": all_messages}
-        result = await agent.ainvoke(initial_state, config)
-        
-        # Extract final answer
-        answer = result['messages'][-1].content
-        
-        # Save all messages to database (function handles deduplication)
-        save_messages_to_db(thread_id, result['messages'])
-        
-        # Update thread metadata
+        if is_new:
+            create_thread(thread_id=thread_id, title=message[:60], preview=message[:50])
+
+        # The database holds the whole history, so it is sent to the agent every turn
+        messages = load_messages_from_db(thread_id) + [HumanMessage(content=message)]
+        seen = len(messages)
+
+        async for mode, data in get_science_agent().astream(
+            {"messages": messages}, stream_mode=["messages", "values"]
+        ):
+            if mode == "messages":
+                chunk, metadata = data
+                # Skip tool results and the arXiv query rewriter, which also uses an LLM
+                if (
+                    metadata.get("langgraph_node") == "generate"
+                    and isinstance(chunk, AIMessageChunk)
+                    and chunk.content
+                ):
+                    yield {"type": "token", "text": chunk.content}
+            else:
+                messages = data["messages"]
+                for new_message in messages[seen:]:
+                    for call in getattr(new_message, "tool_calls", []):
+                        yield {"type": "search", "query": call["args"].get("question", "")}
+                seen = len(messages)
+
+        save_messages_to_db(thread_id, messages)
         update_thread_metadata(
             thread_id=thread_id,
-            message_count=len(result['messages']),
-            preview=req.message[:50]
+            message_count=len(messages),
+            preview=message[:50],
         )
-        
-        return ChatResponse(
-            reply=answer,
-            thread_id=thread_id,
-            mode="agent" if req.use_agent else "echo"
-        )
-    
+        yield {"type": "done", "reply": messages[-1].content}
+
     except Exception as e:
-        logger.error(f"Chat error: {e}")
-        return ChatResponse(
-            reply=f"Error: {str(e)}",
-            thread_id=thread_id,
-            mode="error"
-        )
+        logger.exception("Chat error")
+        yield {"type": "error", "message": f"Error: {e}"}
+
+
+@app.post("/api/chat", response_model=ChatResponse)
+async def chat(req: ChatRequest) -> ChatResponse:
+    """Answer a message and return the complete reply at once."""
+    thread_id, reply, mode = "", "", "agent"
+    async for event in run_turn(req.message, req.thread_id):
+        if event["type"] == "thread":
+            thread_id = event["thread_id"]
+        elif event["type"] == "done":
+            reply = event["reply"]
+        elif event["type"] == "error":
+            reply, mode = event["message"], "error"
+    return ChatResponse(reply=reply, thread_id=thread_id, mode=mode)
+
+
+# Keeps a reference to running turns, which asyncio would otherwise garbage collect
+_running_turns: set[asyncio.Task] = set()
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(req: ChatRequest) -> StreamingResponse:
+    """Answer a message, streaming run_turn events as one JSON object per line."""
+    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    async def produce() -> None:
+        try:
+            async for event in run_turn(req.message, req.thread_id):
+                queue.put_nowait(event)
+        finally:
+            queue.put_nowait(None)
+
+    # A separate task, so the answer is still saved if the browser disconnects
+    task = asyncio.create_task(produce())
+    _running_turns.add(task)
+    task.add_done_callback(_running_turns.discard)
+
+    async def lines() -> AsyncIterator[str]:
+        while (event := await queue.get()) is not None:
+            yield json.dumps(event) + "\n"
+
+    return StreamingResponse(
+        lines(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/threads")

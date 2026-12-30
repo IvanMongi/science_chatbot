@@ -1,20 +1,18 @@
 """
-Conversation persistence layer using LangGraph MemorySaver.
-Manages thread metadata and checkpoints for conversation memory.
+Conversation persistence layer.
+Stores thread metadata and message history in SQLite.
 """
 
 import logging
 import sqlite3
 from datetime import datetime
 from typing import Optional
-from langgraph.checkpoint.memory import MemorySaver
 from sqlite3 import Connection
 
 logger = logging.getLogger(__name__)
 
 # Database setup for thread metadata
 DATABASE_PATH = "./conversations.db"
-_memory_saver = None
 
 
 def _get_db_connection() -> Connection:
@@ -66,18 +64,6 @@ def _init_db():
 
 # Initialize database on module import
 _init_db()
-
-
-def get_checkpointer():
-    """
-    Get the LangGraph MemorySaver checkpointer.
-    This stores conversation state in memory for the current session.
-    Note: For production, consider using SqliteSaver from langgraph-checkpoint-sqlite package.
-    """
-    global _memory_saver
-    if _memory_saver is None:
-        _memory_saver = MemorySaver()
-    return _memory_saver
 
 
 def create_thread(thread_id: str, title: str = "Untitled", preview: str = "") -> dict:

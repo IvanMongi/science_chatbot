@@ -2,6 +2,7 @@
 arXiv search tool for scientific papers.
 """
 
+import asyncio
 import logging
 import arxiv
 from typing import Optional
@@ -22,7 +23,11 @@ logging.getLogger('httpcore').setLevel(logging.ERROR)
 
 # Initialize lightweight LLM for query transformation
 OPENAI_API_KEY = SecretStr(settings.openai_api_key) if settings.openai_api_key else None
-query_llm = ChatOpenAI(model="gpt-4o-nano", temperature=0, api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+query_llm = ChatOpenAI(
+    model=settings.openai_model,
+    reasoning_effort=settings.openai_reasoning_effort,
+    api_key=OPENAI_API_KEY,
+) if OPENAI_API_KEY else None
 
 
 def transform_query_to_arxiv(natural_query: str) -> str:
@@ -92,7 +97,8 @@ async def search_arxiv(query: str, limit: int = 5) -> list[dict]:
 
     try:
         # Transform natural language query to optimized arXiv query
-        search_query = transform_query_to_arxiv(query)
+        # Run blocking calls in a thread so other requests keep streaming
+        search_query = await asyncio.to_thread(transform_query_to_arxiv, query)
         search = arxiv.Search(
             query=search_query,
             max_results=limit,
@@ -103,7 +109,7 @@ async def search_arxiv(query: str, limit: int = 5) -> list[dict]:
         client = arxiv.Client()
         
         # Execute the search
-        results_iter = client.results(search)
+        results_iter = await asyncio.to_thread(lambda: list(client.results(search)))
         
         results = []
         for result in results_iter:

@@ -7,7 +7,6 @@ import sqlite3
 from datetime import datetime
 
 from persistence import (
-    get_checkpointer,
     create_thread,
     list_threads,
     get_thread,
@@ -16,18 +15,6 @@ from persistence import (
     _get_db_connection,
     DATABASE_PATH
 )
-
-
-def test_checkpointer():
-    """Test that checkpointer is initialized correctly."""
-    checkpointer = get_checkpointer()
-    assert checkpointer is not None
-    print("✓ Checkpointer initialized successfully")
-    
-    # Verify it's a singleton
-    checkpointer2 = get_checkpointer()
-    assert checkpointer is checkpointer2
-    print("✓ Checkpointer is singleton")
 
 
 def test_database_initialization():
@@ -152,7 +139,6 @@ def run_all_tests():
     print("Running persistence layer tests...\n")
     
     try:
-        test_checkpointer()
         test_database_initialization()
         test_crud_operations()
         test_pagination()

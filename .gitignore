@@ -80,3 +80,10 @@ build/
 
 .DS_Store
 Thumbs.db
+
+
+# ============================
+# Local chat history
+# ============================
+
+backend/conversations.db

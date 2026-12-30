@@ -8,6 +8,7 @@ from typing import Any, Literal
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, ToolMessage
 from langgraph.graph import StateGraph, START, END
 from langgraph.prebuilt import ToolNode, tools_condition
+from IPython import get_ipython
 from IPython.display import Image, display
 from langchain_openai import ChatOpenAI
 from langchain_core.tools import tool
@@ -18,7 +19,6 @@ from .tools.wikipedia_search import search_wikipedia
 from .tools.arxiv_search import search_arxiv
 from .prompts import SYSTEM_PROMPT
 from config import settings
-from persistence import get_checkpointer
 
 # Set up loggerToolMessage
 logger = logging.getLogger(__name__)
@@ -34,7 +34,9 @@ async def search_tool(question: str) -> dict:
     Determines search strategy and retrieves relevant information from Wikipedia and arXiv.
     
     Args:
-        question: The user's scientific question
+        question: Short search query of 2-6 words naming one topic, like an article
+            title (e.g. "dark matter", "CRISPR base editing"). Long queries return no
+            results, so search once per topic. Include the word "paper" to also search arXiv.
         
     Returns:
         Dictionary containing wiki_results and arxiv_results
@@ -66,7 +68,11 @@ async def search_tool(question: str) -> dict:
 tools = [search_tool]
 
 # Define the llm instance
-llm = ChatOpenAI(model="gpt-4.1-nano", temperature=1, api_key=OPENAI_API_KEY)
+llm = ChatOpenAI(
+    model=settings.openai_model,
+    reasoning_effort=settings.openai_reasoning_effort,
+    api_key=OPENAI_API_KEY,
+)
 
 # Create LLM with tools
 llm_with_tools = llm.bind_tools(tools)
@@ -77,7 +83,7 @@ def create_science_agent():
     Create the LangGraph agent for scientific information retrieval.
     
     Returns:
-        Compiled StateGraph ready for execution with persistence
+        Compiled StateGraph ready for execution
     """
     # Create the graph
     workflow = StateGraph(AgentState)
@@ -94,15 +100,16 @@ def create_science_agent():
     )
     workflow.add_edge("tools", "generate")
     
-    # Compile the graph with persistence
-    checkpointer = get_checkpointer()
-    agent = workflow.compile(checkpointer=checkpointer)
+    # No checkpointer: callers pass the full history from the database on every
+    # turn, so a second in-memory copy would duplicate every message
+    agent = workflow.compile()
 
-    # Show graph visualization (optional - only works in Jupyter)
-    try:
-        display(Image(agent.get_graph(xray=True).draw_mermaid_png()))
-    except:
-        pass  # Skip if not in Jupyter environment
+    # Show graph visualization in Jupyter only: rendering it is a slow web request
+    if get_ipython() is not None:
+        try:
+            display(Image(agent.get_graph(xray=True).draw_mermaid_png()))
+        except Exception:
+            pass  # The visualization is optional
 
     return agent
 
@@ -129,7 +136,7 @@ async def generate_answer(state: AgentState):
         *state["messages"]
     ]
 
-    return {"messages": [llm_with_tools.invoke(messages)]}
+    return {"messages": [await llm_with_tools.ainvoke(messages)]}
 
 
 # For testing/development

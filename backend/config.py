@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     enable_agent_mode: bool = True
     
     # LLM Settings
+    openai_model: str = "gpt-6-luna"
+    # gpt-6-luna only supports function calling on Chat Completions with effort "none"
+    openai_reasoning_effort: str = "none"
     openai_api_key: Optional[str] = None  # Replace with your actual API key or set as env variable
 
     # Logging
